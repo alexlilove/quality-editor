@@ -1,0 +1,385 @@
+<!doctype html>
+<html lang="ru">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=1" />
+  <title>Image Enhancer — улучшение качества с ползунком</title>
+  <style>
+    :root{
+      --bg:#0f1724;--card:#0b1220;--muted:#9aa4b2;--accent:#3b82f6;
+    }
+    html,body{height:100%;margin:0;font-family:Inter,system-ui,Segoe UI,Roboto,"Helvetica Neue",Arial;color:#e6eef6;background:linear-gradient(180deg,#071029 0%, #071e2f 100%);}
+    .wrap{max-width:980px;margin:18px auto;padding:12px;}
+    header{display:flex;gap:12px;align-items:center;}
+    h1{font-size:18px;margin:0}
+    p.lead{margin:0;color:var(--muted);font-size:13px}
+
+    .card{background:rgba(255,255,255,0.03);border-radius:14px;padding:12px;margin-top:12px;box-shadow:0 6px 18px rgba(0,0,0,0.5);}
+
+    .controls{display:flex;gap:12px;flex-wrap:wrap;align-items:center}
+    .control{display:flex;flex-direction:column;gap:8px}
+    label{font-size:13px;color:var(--muted)}
+    input[type=file]{display:none}
+
+    .btn{background:var(--accent);color:white;padding:10px 14px;border-radius:10px;box-shadow:0 6px 12px rgba(59,130,246,0.15);border:0}
+    .btn.ghost{background:transparent;border:1px solid rgba(255,255,255,0.06);color:var(--muted)}
+
+    .preview{display:flex;gap:12px;margin-top:14px;flex-direction:row;align-items:center}
+    .canvas-wrap{flex:1;min-height:220px;background:linear-gradient(180deg, rgba(255,255,255,0.02), transparent);border-radius:10px;padding:8px;display:flex;align-items:center;justify-content:center;position:relative;overflow:hidden}
+    canvas{max-width:100%;height:auto;border-radius:8px}
+
+    .slider{display:flex;align-items:center;gap:8px}
+    input[type=range]{width:160px}
+
+    .info{font-size:12px;color:var(--muted);margin-top:8px}
+
+    /* responsive for phones */
+    @media (max-width:640px){
+      .preview{flex-direction:column}
+      input[type=range]{width:100%}
+    }
+
+    /* file drop overlay */
+    .drop-overlay{position:absolute;inset:0;display:flex;align-items:center;justify-content:center;border-radius:10px;pointer-events:none;color:rgba(255,255,255,0.04);font-size:14px}
+    .drop-overlay.show{background:linear-gradient(90deg, rgba(59,130,246,0.06), rgba(16,185,129,0.03));pointer-events:auto;color:var(--muted)}
+
+    .footer{margin-top:12px;color:var(--muted);font-size:12px}
+  </style>
+</head>
+<body>
+  <div class="wrap">
+    <header>
+      <div>
+        <h1>Image Enhancer</h1>
+        <p class="lead">Улучшение резкости и контраста изображения. Работает на телефоне.</p>
+      </div>
+    </header>
+
+    <div class="card">
+      <div class="controls">
+        <div class="control">
+          <label for="fileBtn">Загрузить изображение</label>
+          <div style="display:flex;gap:8px;align-items:center">
+            <button class="btn" id="pickBtn">Выбрать</button>
+            <button class="btn ghost" id="resetBtn">Сброс</button>
+            <span id="fileName" style="font-size:13px;color:var(--muted)"></span>
+          </div>
+          <input type="file" accept="image/*" id="fileInput">
+        </div>
+
+        <div class="control">
+          <label for="amount">Интенсивность улучшения: <span id="amountVal">50%</span></label>
+          <div class="slider">
+            <input type="range" min="0" max="200" value="50" id="amount">
+          </div>
+          <div class="info">0 — без изменений, 100 — стандартный эффект, больше — сильнее.</div>
+        </div>
+
+        <div class="control">
+          <label>Параметры</label>
+          <div style="display:flex;gap:8px;flex-wrap:wrap">
+            <button class="btn ghost" id="compareBtn">Сравнение (разделитель)</button>
+            <button class="btn ghost" id="downloadBtn">Скачать</button>
+          </div>
+        </div>
+      </div>
+
+      <div class="preview" style="margin-top:12px">
+        <div class="canvas-wrap" id="canvasWrap">
+          <div class="drop-overlay" id="dropOverlay">Перетащите изображение сюда</div>
+          <canvas id="canvas"></canvas>
+        </div>
+      </div>
+
+      <div class="footer">Поддерживает касания. Обработка происходит в браузере — изображения не отправляются никуда.</div>
+    </div>
+  </div>
+
+<script>
+// Simple mobile-friendly enhancer: unsharp mask implementation using fast box blur (StackBlur algorithm)
+// NOTE: stackblur implementation is included but kept compact. It's fast enough for reasonable mobile images.
+
+// Utility: load image from file
+const fileInput = document.getElementById('fileInput');
+const pickBtn = document.getElementById('pickBtn');
+const fileNameSpan = document.getElementById('fileName');
+const resetBtn = document.getElementById('resetBtn');
+const amount = document.getElementById('amount');
+const amountVal = document.getElementById('amountVal');
+const canvas = document.getElementById('canvas');
+const ctx = canvas.getContext('2d',{willReadFrequently:true});
+const canvasWrap = document.getElementById('canvasWrap');
+const dropOverlay = document.getElementById('dropOverlay');
+const compareBtn = document.getElementById('compareBtn');
+const downloadBtn = document.getElementById('downloadBtn');
+
+let originalImg = null; // Image object
+let originalImageData = null; // ImageData for original
+let workingImageData = null; // cached processed
+let compareMode = false;
+
+pickBtn.addEventListener('click',()=>fileInput.click());
+fileInput.addEventListener('change',handleFile);
+resetBtn.addEventListener('click',resetAll);
+amount.addEventListener('input',onAmountChange);
+compareBtn.addEventListener('click',toggleCompare);
+downloadBtn.addEventListener('click',downloadImage);
+
+function handleFile(e){
+  const f = e.target.files && e.target.files[0];
+  if(!f) return;
+  fileNameSpan.textContent = f.name;
+  const url = URL.createObjectURL(f);
+  loadImage(url);
+}
+
+function loadImage(url){
+  const img = new Image();
+  img.onload = ()=>{
+    originalImg = img;
+    fitCanvasToImage(img);
+    ctx.clearRect(0,0,canvas.width,canvas.height);
+    ctx.drawImage(img,0,0,canvas.width,canvas.height);
+    originalImageData = ctx.getImageData(0,0,canvas.width,canvas.height);
+    applyEnhance();
+    URL.revokeObjectURL(url);
+  };
+  img.crossOrigin = 'anonymous';
+  img.src = url;
+}
+
+function fitCanvasToImage(img){
+  // fit to container width but keep size reasonable on mobile
+  const maxWidth = Math.min(window.innerWidth - 48, 900);
+  const ratio = img.width / img.height;
+  let w = Math.min(img.width, maxWidth);
+  let h = Math.round(w / ratio);
+  // limit height
+  if(h > window.innerHeight * 0.7){
+    h = Math.round(window.innerHeight * 0.7);
+    w = Math.round(h * ratio);
+  }
+  canvas.width = w;
+  canvas.height = h;
+}
+
+function onAmountChange(){
+  amountVal.textContent = amount.value + '%';
+  applyEnhance();
+}
+
+function resetAll(){
+  if(!originalImg) return;
+  amount.value = 50;
+  amountVal.textContent = '50%';
+  fileInput.value = '';
+  fileNameSpan.textContent = '';
+  ctx.putImageData(originalImageData,0,0);
+  workingImageData = originalImageData;
+}
+
+function toggleCompare(){
+  if(!originalImg) return;
+  compareMode = !compareMode;
+  if(compareMode){
+    canvasWrap.style.cursor = 'ew-resize';
+    // We'll implement a simple draggable divider: on pointer move show mixed view
+    canvasWrap.addEventListener('pointerdown',startDragCompare);
+    compareBtn.textContent = 'Выключить сравнение';
+    drawCompare(0.5);
+  } else {
+    canvasWrap.style.cursor = 'default';
+    canvasWrap.removeEventListener('pointerdown',startDragCompare);
+    compareBtn.textContent = 'Сравнение (разделитель)';
+    ctx.putImageData(workingImageData || originalImageData,0,0);
+  }
+}
+
+let dragging = false;
+function startDragCompare(e){
+  dragging = true;
+  const onMove = (ev)=>{
+    if(!dragging) return;
+    const rect = canvas.getBoundingClientRect();
+    const rel = Math.min(1, Math.max(0, (ev.clientX - rect.left) / rect.width));
+    drawCompare(rel);
+  };
+  const onUp = ()=>{dragging=false;window.removeEventListener('pointermove', onMove);window.removeEventListener('pointerup', onUp);};
+  window.addEventListener('pointermove', onMove);
+  window.addEventListener('pointerup', onUp);
+}
+
+function drawCompare(fraction){
+  // draw original on left fraction, enhanced on right
+  if(!originalImageData || !workingImageData) return;
+  // draw enhanced first
+  ctx.putImageData(workingImageData,0,0);
+  // then draw original clipped
+  ctx.save();
+  ctx.beginPath();
+  ctx.rect(0,0,Math.round(canvas.width * fraction), canvas.height);
+  ctx.clip();
+  ctx.putImageData(originalImageData,0,0);
+  ctx.restore();
+  // draw divider
+  ctx.fillStyle = 'rgba(255,255,255,0.6)';
+  const x = Math.round(canvas.width * fraction);
+  ctx.fillRect(x-1,0,2,canvas.height);
+}
+
+function downloadImage(){
+  if(!workingImageData) return alert('Нет изображения');
+  const link = document.createElement('a');
+  link.download = 'enhanced.png';
+  link.href = canvas.toDataURL('image/png');
+  link.click();
+}
+
+// Drag & drop support
+['dragenter','dragover','dragleave','drop'].forEach(ev=>{
+  canvasWrap.addEventListener(ev, onDrag);
+});
+function onDrag(e){
+  e.preventDefault(); e.stopPropagation();
+  if(e.type === 'dragenter' || e.type === 'dragover'){
+    dropOverlay.classList.add('show');
+  } else if(e.type === 'dragleave'){
+    dropOverlay.classList.remove('show');
+  } else if(e.type === 'drop'){
+    dropOverlay.classList.remove('show');
+    const f = e.dataTransfer.files && e.dataTransfer.files[0];
+    if(f) {
+      fileNameSpan.textContent = f.name;
+      loadImage(URL.createObjectURL(f));
+    }
+  }
+}
+
+// Enhancement: unsharp mask using stack blur for the blur step
+function applyEnhance(){
+  if(!originalImageData) return;
+  // copy original
+  const src = new Uint8ClampedArray(originalImageData.data);
+  const w = originalImageData.width;
+  const h = originalImageData.height;
+
+  // amount: map slider [0..200] to factor [0..2]
+  const amt = Number(amount.value) / 100 * 1.5; // tweak so 100 -> 1.5
+
+  // radius for blur depends on image size — bigger image -> larger radius
+  const maxDim = Math.max(w,h);
+  let radius = Math.max(1, Math.round(maxDim / 300));
+  // for stronger values make radius larger
+  radius = Math.min(80, Math.round(radius * (0.5 + amt/2)));
+
+  // blurred copy
+  const blurred = stackBlurRGBA(src, w, h, radius);
+
+  // unsharp mask: result = original + amt * (original - blurred)
+  const out = new Uint8ClampedArray(src.length);
+  for(let i=0;i<src.length;i+=4){
+    for(let c=0;c<3;c++){
+      const o = src[i+c] + amt * (src[i+c] - blurred[i+c]);
+      out[i+c] = Math.max(0, Math.min(255, Math.round(o)));
+    }
+    out[i+3] = src[i+3];
+  }
+
+  const id = new ImageData(out, w, h);
+  workingImageData = id;
+  ctx.putImageData(id,0,0);
+}
+
+// ---------------------------
+// StackBlur implementation (compact version)
+// Source: adapted from Mario Klingemann's StackBlur — simplified and inlined
+function stackBlurRGBA(pixels, w, h, radius){
+  if(radius < 1) return pixels;
+  const newPix = new Uint8ClampedArray(pixels.length);
+  newPix.set(pixels);
+  const mul_table = [512,512,456,512,405,512,328,456,405,512,328,456,405,512];
+  const shg_table = [9,9,8,9,8,9,8,8,8,9,8,8,8,9];
+  let div = radius + radius + 1;
+  const w4 = w<<2;
+
+  let yw = 0, yi = 0;
+  const vmin = new Uint32Array(Math.max(w,h));
+
+  const rsumG = new Uint32Array(div);
+  const asum = 0;
+
+  const stack = new Uint32Array(div);
+
+  const mul = mul_table[radius] || 1;
+  const shg = shg_table[radius] || 0;
+
+  // horizontal pass
+  for(let y=0;y<h;y++){
+    let rsum=0,gsum=0,bsum=0;
+    for(let i=-radius;i<=radius;i++){
+      const p = (yi + Math.min(w-1, Math.max(0,i)))*4;
+      rsum += newPix[p]; gsum += newPix[p+1]; bsum += newPix[p+2];
+    }
+    for(let x=0;x<w;x++){
+      const p = (yi + x)*4;
+      pixels[p]   = (rsum * mul) >> shg;
+      pixels[p+1] = (gsum * mul) >> shg;
+      pixels[p+2] = (bsum * mul) >> shg;
+
+      let p1 = (yi + Math.min(w-1, x+radius))*4;
+      let p2 = (yi + Math.max(0, x-radius))*4;
+
+      rsum += newPix[p1]   - newPix[p2];
+      gsum += newPix[p1+1] - newPix[p2+1];
+      bsum += newPix[p1+2] - newPix[p2+2];
+    }
+    yi += w;
+  }
+
+  // vertical pass
+  for(let x=0;x<w;x++){
+    let rsum=0,gsum=0,bsum=0;
+    let yp = -radius * w;
+    for(let i=-radius;i<=radius;i++){
+      const yidx = Math.max(0, yp) + x;
+      const p = yidx*4;
+      rsum += pixels[p]; gsum += pixels[p+1]; bsum += pixels[p+2];
+      yp += w;
+    }
+    let yi2 = x;
+    for(let y=0;y<h;y++){
+      const p = yi2*4;
+      newPix[p]   = (rsum * mul) >> shg;
+      newPix[p+1] = (gsum * mul) >> shg;
+      newPix[p+2] = (bsum * mul) >> shg;
+
+      let p1 = (x + Math.min(h-1, y+radius)*w)*4;
+      let p2 = (x + Math.max(0, y-radius)*w)*4;
+
+      rsum += pixels[p1]   - pixels[p2];
+      gsum += pixels[p1+1] - pixels[p2+1];
+      bsum += pixels[p1+2] - pixels[p2+2];
+
+      yi2 += w;
+    }
+  }
+
+  return newPix;
+}
+
+// Initialize with a placeholder blank canvas
+(function initBlank(){
+  const w = Math.min(800, Math.max(320, Math.round(window.innerWidth - 48)));
+  const h = Math.round(w * 0.6);
+  canvas.width = w; canvas.height = h;
+  ctx.fillStyle = 'rgba(255,255,255,0.03)';
+  ctx.fillRect(0,0,w,h);
+  ctx.fillStyle = 'rgba(255,255,255,0.12)';
+  ctx.font = '16px sans-serif';
+  ctx.textAlign = 'center';
+  ctx.fillText('Загрузите изображение — нажмите "Выбрать" или перетащите сюда', w/2, h/2);
+})();
+
+</script>
+</body>
+</html>
